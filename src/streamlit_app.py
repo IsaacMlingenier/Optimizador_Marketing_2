@@ -2,7 +2,7 @@
 # ============================================================
 # OPTIMIZADOR INTELIGENTE DE CAMPAÑAS DIGITALES
 # Ciencia de Datos + Machine Learning + Optimización + Streamlit
-# Autor: Prototipo académico
+# Autor: IECF
 # ============================================================
 
 import streamlit as st
@@ -10,6 +10,12 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
+import os
+
+try:
+    from huggingface_hub import InferenceClient
+except Exception:
+    InferenceClient = None
 
 from sklearn.model_selection import train_test_split
 from sklearn.compose import ColumnTransformer
@@ -351,7 +357,6 @@ def random_budget_optimizer(
 ):
     """
     Optimización por búsqueda aleatoria controlada.
-    Ventaja para una charla: es intuitiva y fácil de explicar.
     Prueba miles de distribuciones de presupuesto y selecciona la mejor.
     """
     rng = np.random.default_rng(seed)
@@ -436,6 +441,357 @@ def current_allocation_baseline(df, model, total_budget, channels, objective, se
         "conversiones_estimadas": preds
     })
 
+
+
+# ------------------------------------------------------------
+# AGENTE IA PARA INTERPRETAR LA OPTIMIZACIÓN
+# ------------------------------------------------------------
+def get_secret_value(name):
+    """
+    Lee secretos desde variables de entorno de Hugging Face Spaces
+    o desde st.secrets si la app se ejecuta localmente.
+    """
+    value = os.getenv(name)
+    if value:
+        return value
+    try:
+        return st.secrets.get(name)
+    except Exception:
+        return None
+
+
+def df_preview_text(dataframe, max_rows=8):
+    """
+    Convierte una tabla pequeña en texto para enviarla al agente IA.
+    No usa to_markdown para evitar depender de tabulate.
+    """
+    if dataframe is None or len(dataframe) == 0:
+        return "Sin datos disponibles."
+    return dataframe.head(max_rows).to_string(index=False)
+
+
+def build_optimization_prompt(context, user_question=""):
+    """
+    Construye el contexto analítico que leerá el agente IA.
+    El agente no recibe toda la base, sino un resumen seguro y compacto.
+    """
+    comparison = context.get("comparison")
+    best = context.get("best")
+    baseline = context.get("baseline")
+    frontier = context.get("frontier")
+
+    metrics = context.get("metrics", {})
+    metrics_text = (
+        f"MAE={metrics.get('MAE', 0):.3f}, "
+        f"RMSE={metrics.get('RMSE', 0):.3f}, "
+        f"R2={metrics.get('R2', 0):.3f}"
+    )
+
+    math_function = f"""
+Función objetivo usada en el prototipo:
+Maximizar: Z = sum_i f_hat_i(b_i, x_i)
+Sujeto a:
+1) sum_i b_i = B
+2) B * min_pct <= b_i <= B * max_pct
+3) b_i >= 0
+
+Donde:
+- b_i es el presupuesto asignado al canal i.
+- B es el presupuesto total disponible.
+- f_hat_i(b_i, x_i) es la predicción del modelo de machine learning para el canal i.
+- x_i incluye canal, objetivo, segmento, dispositivo, impresiones, clics, leads, CTR, CPC, CPL y tasa de conversión.
+- El algoritmo usado es una búsqueda aleatoria controlada con distribución Dirichlet, límites mínimos y máximos por canal, y selección del escenario con mayor resultado estimado.
+"""
+
+    return f"""
+Eres un agente experto en ciencia de datos, marketing digital y optimización presupuestal.
+Analiza los resultados de un prototipo académico en Streamlit y responde en español, con tono ejecutivo, pedagógico y claro.
+
+Contexto del modelo:
+- Variable objetivo: {context.get('target')}
+- Modelo predictivo usado: {context.get('model_name')}
+- Métricas del modelo: {metrics_text}
+- Presupuesto total: {currency(context.get('total_budget', 0))}
+- Mínimo por canal: {context.get('min_pct', 0)*100:.1f}%
+- Máximo por canal: {context.get('max_pct', 0)*100:.1f}%
+- Objetivo de campaña: {context.get('opt_objective')}
+- Segmento objetivo: {context.get('opt_segment')}
+- Dispositivo predominante: {context.get('opt_device')}
+
+Resultados globales:
+- Escenario base estimado: {context.get('base_total', 0):.3f}
+- Escenario optimizado estimado: {context.get('opt_total', 0):.3f}
+- Mejora estimada: {context.get('improvement', 0)*100:.2f}%
+
+Tabla comparativa por canal:
+{df_preview_text(comparison, max_rows=10)}
+
+Escenario base por canal:
+{df_preview_text(baseline, max_rows=10)}
+
+Escenario optimizado por canal:
+{df_preview_text(best, max_rows=10)}
+
+Mejores escenarios de la frontera simulada:
+{df_preview_text(frontier, max_rows=10)}
+
+{math_function}
+
+Instrucciones de respuesta:
+1. Resume la recomendación principal en máximo 5 líneas.
+2. Explica qué canales deberían recibir más o menos presupuesto y por qué.
+3. Explica el algoritmo usado en lenguaje sencillo.
+4. Presenta la función matemática de optimización en notación clara.
+5. Incluye una advertencia metodológica sobre el uso de datos sintéticos o históricos.
+6. Cierra con 3 recomendaciones accionables para un equipo de marketing.
+
+Pregunta adicional del usuario:
+{user_question if user_question else 'No se indicó una pregunta adicional.'}
+"""
+
+
+def local_optimization_interpretation(context):
+    """
+    Respuesta local de respaldo si no hay token o si falla el llamado al LLM.
+    """
+    comparison = context.get("comparison", pd.DataFrame()).copy()
+    improvement = context.get("improvement", 0)
+    total_budget = context.get("total_budget", 0)
+    target_name = context.get("target", "conversiones")
+    model_name = context.get("model_name", "modelo predictivo")
+
+    top_lines = []
+    if len(comparison) > 0 and "diferencia_presupuesto" in comparison.columns:
+        tmp = comparison.sort_values("diferencia_presupuesto", ascending=False)
+        increases = tmp.head(2)[["canal", "diferencia_presupuesto"]]
+        decreases = tmp.tail(2)[["canal", "diferencia_presupuesto"]]
+        for _, row in increases.iterrows():
+            top_lines.append(f"- Aumentar inversión en **{row['canal']}** en aproximadamente {currency(row['diferencia_presupuesto'])}.")
+        for _, row in decreases.iterrows():
+            top_lines.append(f"- Reducir o controlar inversión en **{row['canal']}** en aproximadamente {currency(abs(row['diferencia_presupuesto']))}.")
+
+    bullets = "\n".join(top_lines) if top_lines else "- Ejecuta la optimización para obtener recomendaciones por canal."
+
+    return f"""
+### Interpretación ejecutiva de la optimización
+
+Con el mismo presupuesto total de **{currency(total_budget)}**, el prototipo estima una mejora aproximada de **{pct(improvement)}** en la variable objetivo **{target_name}**. La recomendación no consiste en gastar más, sino en redistribuir el presupuesto hacia los canales donde el modelo predice mayor eficiencia.
+
+### Recomendación por canal
+
+{bullets}
+
+### Algoritmo utilizado
+
+El sistema usa un enfoque híbrido: primero entrena un modelo predictivo, en este caso **{model_name}**, para estimar resultados futuros a partir de variables como canal, inversión, impresiones, clics, leads, CTR, CPC, CPL y tasa de conversión. Luego aplica una **búsqueda aleatoria controlada**: genera miles de posibles distribuciones de presupuesto, respeta límites mínimos y máximos por canal, calcula el resultado esperado de cada escenario y selecciona la mejor asignación.
+
+### Función matemática de optimización
+
+La idea central puede expresarse así:
+
+$$
+\\max_{{b_1,\\dots,b_k}} Z = \\sum_{{i=1}}^k \\hat{{f}}_i(b_i, x_i)
+$$
+
+sujeta a:
+
+$$
+\\sum_{{i=1}}^k b_i = B, \\quad B\\cdot p_{{min}} \\leq b_i \\leq B\\cdot p_{{max}}, \\quad b_i \\geq 0
+$$
+
+Donde $b_i$ es el presupuesto del canal $i$, $B$ es el presupuesto total, y $\\hat{{f}}_i$ es la predicción del modelo para el canal $i$.
+
+### Advertencia metodológica
+
+Los resultados deben interpretarse como apoyo a la decisión, no como una garantía absoluta. Si se usan datos sintéticos, el análisis sirve para demostrar el método. Si se usan datos reales, la calidad de la recomendación dependerá de la calidad, cobertura y actualidad de los datos históricos.
+
+### Recomendaciones accionables
+
+1. Validar la recomendación con una prueba A/B o piloto controlado.
+2. Revisar semanalmente si los canales reasignados mantienen eficiencia.
+3. Incorporar variables adicionales como temporada, creatividad, audiencia, ubicación y etapa del embudo.
+"""
+
+
+def call_huggingface_agent(prompt, model_id, token=None):
+    """
+    Llama a un modelo conversacional desde Hugging Face Inference API.
+    """
+    if InferenceClient is None:
+        raise RuntimeError("No se pudo importar huggingface_hub. Revisa requirements.txt.")
+
+    client = InferenceClient(model=model_id, token=token)
+    response = client.chat_completion(
+        messages=[
+            {
+                "role": "system",
+                "content": "Eres un agente analítico experto en optimización, marketing digital y ciencia de datos. Responde en español claro y formal."
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ],
+        max_tokens=950,
+        temperature=0.25,
+    )
+
+    try:
+        return response.choices[0].message.content
+    except Exception:
+        return str(response)
+
+
+def render_ai_agent_panel():
+    """
+    Renderiza la ventana del agente IA en Streamlit.
+    """
+    st.subheader("💬 Interpretación automática y agente IA")
+
+    if "last_optimization_context" not in st.session_state:
+        st.info("Primero ejecuta la optimización. Después de los resultados aparecerá aquí la interpretación automática del agente IA.")
+        st.markdown(local_optimization_interpretation({
+            "total_budget": 0,
+            "improvement": 0,
+            "target": target,
+            "model_name": model_name,
+            "comparison": pd.DataFrame()
+        }))
+        return
+
+    context = st.session_state["last_optimization_context"]
+
+    st.markdown("""
+    <div class="insight-box">
+    <b>Qué hace este agente:</b> lee el escenario base, el escenario optimizado, la mejora estimada, las restricciones presupuestales y las métricas del modelo. Luego genera una explicación ejecutiva y matemática para apoyar la toma de decisiones.
+    </div>
+    """, unsafe_allow_html=True)
+
+    default_model = os.getenv("HF_LLM_MODEL", "mistralai/Mistral-7B-Instruct-v0.3")
+    model_id = st.text_input(
+        "Modelo conversacional de Hugging Face",
+        value=default_model,
+        help="También puedes definir la variable HF_LLM_MODEL en Settings → Variables and secrets del Space."
+    )
+
+    user_question = st.text_area(
+        "Pregunta adicional para el agente IA",
+        value="Explica la recomendación como si fuera para un comité directivo de marketing.",
+        height=100
+    )
+
+    use_llm = st.toggle(
+        "Usar modelo IA externo de Hugging Face",
+        value=True,
+        help="Si no hay token o falla el modelo, la app mostrará una interpretación local de respaldo."
+    )
+
+    if st.button("🧠 Generar / actualizar interpretación con IA", use_container_width=True):
+        prompt = build_optimization_prompt(context, user_question=user_question)
+        token = get_secret_value("HF_TOKEN")
+
+        if use_llm:
+            try:
+                with st.spinner("Generando interpretación con el agente IA..."):
+                    answer = call_huggingface_agent(prompt, model_id=model_id, token=token)
+                st.session_state["last_ai_answer"] = answer
+            except Exception as e:
+                st.warning(f"No fue posible usar el modelo externo. Se muestra una interpretación local de respaldo. Detalle: {e}")
+                st.session_state["last_ai_answer"] = local_optimization_interpretation(context)
+        else:
+            st.session_state["last_ai_answer"] = local_optimization_interpretation(context)
+
+    if "last_ai_answer" in st.session_state:
+        st.markdown(st.session_state["last_ai_answer"])
+
+        st.download_button(
+            "⬇️ Descargar interpretación IA",
+            st.session_state["last_ai_answer"].encode("utf-8"),
+            "interpretacion_agente_ia.md",
+            "text/markdown",
+            use_container_width=True
+        )
+
+
+
+def render_optimization_results(context):
+    """
+    Renderiza nuevamente los resultados de la última optimización almacenada.
+    Esto permite que los resultados permanezcan visibles aunque Streamlit recargue la página
+    cuando el usuario interactúa con el agente IA.
+    """
+    baseline = context["baseline"]
+    best = context["best"]
+    comparison = context["comparison"]
+    frontier = context["frontier"]
+    base_total = context["base_total"]
+    opt_total = context["opt_total"]
+    improvement = context["improvement"]
+    total_budget = context["total_budget"]
+
+    st.markdown("---")
+    st.markdown("## 📌 Resultados de la optimización")
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Escenario base", f"{base_total:,.2f}".replace(",", "."))
+    c2.metric("Escenario optimizado", f"{opt_total:,.2f}".replace(",", "."))
+    c3.metric("Mejora estimada", pct(improvement))
+
+    st.markdown("### Presupuesto actual estimado vs presupuesto optimizado")
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=comparison["canal"],
+        y=comparison["presupuesto_actual_estimado"],
+        name="Actual estimado"
+    ))
+    fig.add_trace(go.Bar(
+        x=comparison["canal"],
+        y=comparison["presupuesto_optimizado"],
+        name="Optimizado"
+    ))
+    fig.update_layout(
+        barmode="group",
+        height=480,
+        yaxis_title="Presupuesto",
+        title="Comparación de asignación presupuestal"
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.markdown("### Recomendación final por canal")
+
+    display = comparison.copy()
+    display["presupuesto_actual_estimado"] = display["presupuesto_actual_estimado"].apply(currency)
+    display["presupuesto_optimizado"] = display["presupuesto_optimizado"].apply(currency)
+    display["diferencia_presupuesto"] = display["diferencia_presupuesto"].apply(currency)
+    display["conversiones_estimadas_x"] = display["conversiones_estimadas_x"].round(2)
+    display["conversiones_estimadas_y"] = display["conversiones_estimadas_y"].round(2)
+    display = display.rename(columns={
+        "conversiones_estimadas_x": "resultado_base_estimado",
+        "conversiones_estimadas_y": "resultado_optimizado_estimado"
+    })
+
+    st.dataframe(display, use_container_width=True)
+
+    st.markdown("### Frontera de mejores escenarios evaluados")
+
+    if len(frontier) > 0:
+        fig = px.histogram(
+            frontier,
+            x="conversiones_estimadas",
+            nbins=40,
+            title="Distribución de resultados en los mejores escenarios simulados"
+        )
+        fig.update_layout(height=420)
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.markdown(f"""
+    <div class="success-box">
+    <b>Conclusión ejecutiva:</b> con el mismo presupuesto total de <b>{currency(total_budget)}</b>,
+    el sistema estima una mejora aproximada de <b>{pct(improvement)}</b> al redistribuir la inversión.
+    Esto no significa gastar más, sino invertir mejor.
+    </div>
+    """, unsafe_allow_html=True)
 
 # ------------------------------------------------------------
 # SIDEBAR
@@ -837,72 +1193,43 @@ with tab4:
             opt_total = best["conversiones_estimadas"].sum()
             improvement = (opt_total - base_total) / max(base_total, 1)
 
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Escenario base", f"{base_total:,.2f}".replace(",", "."))
-            c2.metric("Escenario optimizado", f"{opt_total:,.2f}".replace(",", "."))
-            c3.metric("Mejora estimada", pct(improvement))
-
             comparison = baseline.merge(best, on="canal", how="left")
             comparison["diferencia_presupuesto"] = comparison["presupuesto_optimizado"] - comparison["presupuesto_actual_estimado"]
 
-            st.markdown("### Presupuesto actual estimado vs presupuesto optimizado")
+            optimization_context = {
+                "target": target,
+                "model_name": model_name,
+                "metrics": metrics,
+                "total_budget": total_budget,
+                "min_pct": min_pct,
+                "max_pct": max_pct,
+                "opt_objective": opt_objective,
+                "opt_segment": opt_segment,
+                "opt_device": opt_device,
+                "baseline": baseline,
+                "best": best,
+                "comparison": comparison,
+                "frontier": frontier,
+                "base_total": base_total,
+                "opt_total": opt_total,
+                "improvement": improvement,
+                "channels": channels,
+            }
 
-            fig = go.Figure()
-            fig.add_trace(go.Bar(
-                x=comparison["canal"],
-                y=comparison["presupuesto_actual_estimado"],
-                name="Actual estimado"
-            ))
-            fig.add_trace(go.Bar(
-                x=comparison["canal"],
-                y=comparison["presupuesto_optimizado"],
-                name="Optimizado"
-            ))
-            fig.update_layout(
-                barmode="group",
-                height=480,
-                yaxis_title="Presupuesto",
-                title="Comparación de asignación presupuestal"
-            )
-            st.plotly_chart(fig, use_container_width=True)
-
-            st.markdown("### Recomendación final por canal")
-
-            display = comparison.copy()
-            display["presupuesto_actual_estimado"] = display["presupuesto_actual_estimado"].apply(currency)
-            display["presupuesto_optimizado"] = display["presupuesto_optimizado"].apply(currency)
-            display["diferencia_presupuesto"] = display["diferencia_presupuesto"].apply(currency)
-            display["conversiones_estimadas_x"] = display["conversiones_estimadas_x"].round(2)
-            display["conversiones_estimadas_y"] = display["conversiones_estimadas_y"].round(2)
-            display = display.rename(columns={
-                "conversiones_estimadas_x": "resultado_base_estimado",
-                "conversiones_estimadas_y": "resultado_optimizado_estimado"
-            })
-
-            st.dataframe(display, use_container_width=True)
-
-            st.markdown("### Frontera de mejores escenarios evaluados")
-
-            if len(frontier) > 0:
-                fig = px.histogram(
-                    frontier,
-                    x="conversiones_estimadas",
-                    nbins=40,
-                    title="Distribución de resultados en los mejores escenarios simulados"
-                )
-                fig.update_layout(height=420)
-                st.plotly_chart(fig, use_container_width=True)
-
-            st.markdown(f"""
-            <div class="success-box">
-            <b>Conclusión ejecutiva:</b> con el mismo presupuesto total de <b>{currency(total_budget)}</b>,
-            el sistema estima una mejora aproximada de <b>{pct(improvement)}</b> al redistribuir la inversión.
-            Esto no significa gastar más, sino invertir mejor.
-            </div>
-            """, unsafe_allow_html=True)
+            st.session_state["last_optimization_context"] = optimization_context
+            st.session_state["last_ai_answer"] = local_optimization_interpretation(optimization_context)
 
         except Exception as e:
             st.error(f"No fue posible ejecutar la optimización: {e}")
+
+    if "last_optimization_context" in st.session_state:
+        render_optimization_results(st.session_state["last_optimization_context"])
+
+        st.markdown("---")
+        st.markdown("## 💬 Agente IA posterior a la optimización")
+        render_ai_agent_panel()
+    else:
+        st.info("Configura los parámetros y ejecuta la optimización. Después de los resultados aparecerá en este mismo módulo el agente IA con la interpretación ejecutiva y matemática.")
 
 # ------------------------------------------------------------
 # TAB 5: DATOS
@@ -948,10 +1275,11 @@ with tab5:
         use_container_width=True
     )
 
+
 # ------------------------------------------------------------
 # PIE
 # ------------------------------------------------------------
 st.markdown("---")
 st.caption(
-    "Prototipo. La aplicación demuestra cómo pasar de analítica descriptiva a analítica prescriptiva mediante machine learning y optimización."
+    "Prototipo académico. La aplicación demuestra cómo pasar de analítica descriptiva a analítica prescriptiva mediante machine learning y optimización."
 )
